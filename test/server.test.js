@@ -1,0 +1,28 @@
+/** 서버 테스트: node test/server.test.js */
+const load = require('./gas-mock.js'), assert = require('assert');
+let n = 0; const t = (name, fn) => { fn(); n++; console.log('ok', name); };
+const PW = 'test-pass-1';
+const g = load(), code = r => r.code || 'OK';
+t('ping', () => assert.equal(g.call('ping').ok, true));
+t('잘못된 요청 거절', () => { assert.equal(JSON.parse(g.raw('{')).code, 'BAD_REQUEST'); assert.equal(code(g.call('constructor')), 'NOT_FOUND'); assert.equal(JSON.parse(g.raw('null')).code, 'NOT_FOUND'); });
+let tok;
+t('가입 검증', () => { assert.equal(code(g.call('signUp', { id: 'ab', name: 'a', pw: PW })), 'INVALID'); assert.equal(code(g.call('signUp', { id: 'teacher1', name: 'a', pw: 'short' })), 'INVALID'); assert.equal(code(g.call('signUp', { id: '=cmd1', name: 'a', pw: PW })), 'INVALID'); });
+t('가입·수식 이름 정리', () => { const r = g.call('signUp', { id: 'teacher1', name: '=HYPER<b>', pw: PW }); assert.ok(r.ok); assert.equal(r.name, 'HYPERb'); tok = r.token; });
+t('비밀번호 원문 미저장', () => assert.ok(!JSON.stringify(g.sheets.users_v2.d).includes(PW)));
+t('중복 아이디(대소문자)', () => assert.equal(code(g.call('signUp', { id: 'TEACHER1', name: 'a', pw: PW })), 'EXISTS'));
+t('숫자 아이디', () => { g.call('signUp', { id: '12345', name: 'n', pw: PW }); g.sheets.users_v2.d[2][0] = 12345; assert.ok(g.call('login', { id: '12345', pw: PW }).ok); });
+t('저장·불러오기', () => { assert.ok(g.call('save', { token: tok, items: { memo: { v: '[1]', t: 100 } } }).ok); assert.equal(g.call('load', { token: tok }).items.memo.v, '[1]'); });
+t('오래된 저장은 무시, 최신은 반영', () => { g.call('save', { token: tok, items: { memo: { v: '[0]', t: 50 } } }); assert.equal(g.call('load', { token: tok }).items.memo.v, '[1]'); g.call('save', { token: tok, items: { memo: { v: '[2]', t: 200 } } }); assert.equal(g.call('load', { token: tok }).items.memo.v, '[2]'); });
+t('미래 시각 보정', () => { g.call('save', { token: tok, items: { x: { v: '1', t: 9e15 } } }); assert.ok(g.call('load', { token: tok }).items.x.t <= Date.now()); });
+t('음수 JSON도 저장', () => { g.call('save', { token: tok, items: { neg: { v: '-5', t: 5 } } }); assert.equal(g.call('load', { token: tok }).items.neg.v, '-5'); });
+t('저장 형식 거절', () => { for (const items of [{ 'a b': { v: '1', t: 1 } }, { a: { v: 'x{', t: 1 } }, { a: 1 }, []]) assert.equal(code(g.call('save', { token: tok, items })), 'INVALID'); assert.equal(code(g.call('save', { token: tok, items: { a: { v: '"' + 'x'.repeat(45001) + '"', t: 1 } } })), 'TOO_LARGE'); });
+t('다른 사람 자료 분리', () => { const o = g.call('login', { id: '12345', pw: PW }).token; assert.deepEqual(g.call('load', { token: o }).items, {}); });
+t('토큰 위조·만료 거절', () => { assert.equal(code(g.call('load', {})), 'AUTH'); assert.equal(code(g.call('load', { token: tok + 'x' })), 'AUTH'); const b = Buffer.from(JSON.stringify({ id: '12345', exp: 9e15, v: '' })).toString('base64url'); assert.equal(code(g.call('load', { token: b + '.' + tok.split('.')[1] })), 'AUTH'); const now = Date.now; Date.now = () => now() + 13 * 36e5; assert.equal(code(g.call('load', { token: tok })), 'AUTH'); Date.now = now; });
+t('항목 삭제', () => { assert.equal(g.call('removeKeys', { token: tok, keys: ['x', 'neg'] }).removed, 2); assert.deepEqual(Object.keys(g.call('load', { token: tok }).items), ['memo']); });
+t('이전 계정 로그인·이전, 원본 유지', () => { const u = g.mk('users'); u.d.push(['id', 'pw_hash', 'name', 'c'], ['oldteacher', g.ctx.legacyHash_('abcd'), '옛이름', '']); assert.equal(code(g.call('login', { id: 'oldteacher', pw: 'nope' })), 'AUTH'); assert.equal(g.call('login', { id: 'oldteacher', pw: 'abcd' }).name, '옛이름'); assert.ok(g.call('login', { id: 'oldteacher', pw: 'abcd' }).ok); assert.equal(u.d.length, 2); assert.equal(g.sheets.users_v2.d.filter(r => r[0] === 'oldteacher').length, 1); u.d.push(['oldtwo', 'x', 'y', '']); assert.equal(code(g.call('signUp', { id: 'oldtwo', name: 'a', pw: PW })), 'EXISTS'); });
+t('비밀번호 변경 시 이전 토큰 무효', () => { assert.equal(code(g.call('changePassword', { token: tok, pw: 'bad', newPw: 'new-pass-22' })), 'AUTH_PW'); const r = g.call('changePassword', { token: tok, pw: PW, newPw: 'new-pass-22' }); assert.equal(code(g.call('load', { token: tok })), 'AUTH'); tok = r.token; assert.ok(g.call('load', { token: tok }).ok); });
+t('계정 삭제', () => { assert.ok(g.call('deleteAccount', { token: tok, pw: 'new-pass-22' }).ok); assert.equal(code(g.call('load', { token: tok })), 'AUTH'); assert.equal(code(g.call('login', { id: 'teacher1', pw: 'new-pass-22' })), 'AUTH'); assert.equal(g.sheets.data_v2.d.length, 1); assert.equal(code(g.call('signUp', { id: 'teacher1', name: 'a', pw: PW })), 'EXISTS'); });
+t('로그인 반복 실패 잠금', () => { for (let i = 0; i < 8; i++) g.call('login', { id: 'nobody', pw: 'x' }); assert.equal(code(g.call('login', { id: 'nobody', pw: 'x' })), 'LOCKED'); });
+t('관리자: 미설정·오답·정답', () => { assert.equal(code(g.call('stats', { passcode: '' })), 'ADMIN_OFF'); g.props.ADMIN_PASSCODE = 'admin-pass-9'; assert.equal(code(g.call('stats', { passcode: 'x' })), 'AUTH_PW'); g.call('usage', { counts: { timer: 2, _visit: 1, '<x>': 3 } }); g.call('usage', { counts: { timer: 1 } }); const s = g.call('stats', { passcode: 'admin-pass-9' }); assert.equal(s.tools.timer, 3); assert.equal(Object.keys(s.tools).length, 1); assert.equal(s.users, 2); });
+t('예상 밖 오류는 내부 정보 없이', () => { const f = g.ctx.SpreadsheetApp.getActiveSpreadsheet; g.ctx.SpreadsheetApp.getActiveSpreadsheet = () => { throw new Error('secret path'); }; const r = g.call('login', { id: 'abcd', pw: 'x' }); g.ctx.SpreadsheetApp.getActiveSpreadsheet = f; assert.equal(r.code, 'SERVER'); assert.ok(!JSON.stringify(r).includes('secret')); });
+console.log(n + '개 통과');
